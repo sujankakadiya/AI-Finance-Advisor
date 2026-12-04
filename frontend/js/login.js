@@ -19,7 +19,7 @@ function togglePassword(inputId) {
 /* =========================
    CONFIG
 ========================= */
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE = window.APP_API_BASE || "http://127.0.0.1:8000";
 
 /* =========================
    AUTH HELPERS
@@ -34,7 +34,18 @@ function saveAuth(data) {
     localStorage.setItem("user_email", data.email);
 }
 
-function logout() {
+async function logout() {
+    const token = getToken();
+    if (token) {
+        try {
+            await fetch(`${API_BASE}/auth/logout`, {
+                method: "POST",
+                headers: { "Authorization": `Bearer ${token}` }
+            });
+        } catch (err) {
+            console.warn("Logout request skipped:", err);
+        }
+    }
     localStorage.clear();
     window.location.href = "login.html";
 }

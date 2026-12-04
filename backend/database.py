@@ -1,143 +1,179 @@
 # backend/database.py
-##database connection and tables create 
-# responsibility file backend connect with database
-#user-wise data manage
-import sqlite3
+"""
+Reusable MongoDB Atlas connection and index management module for AI Finance Advisor.
+Uses a single PyMongo MongoClient instance shared across the FastAPI application.
+"""
+
 import logging
 import os
+from pathlib import Path
+from typing import Optional
+
+import certifi
+from dotenv import load_dotenv
+from pymongo import ASCENDING, MongoClient, ReturnDocument, errors
+from pymongo.collection import Collection
+from pymongo.database import Database
 
 logger = logging.getLogger(__name__)
 
-def get_db(user_id: str = None):  ## database connection  create user table
-    """Get database connection for a specific user"""
-    if user_id:
-        # Use user-specific database
-        db_path = f"data/{user_id}.db"
-        os.makedirs("data", exist_ok=True)
-    else:
-        # Default database for auth
-        db_path = "expenses.db"
-    
-    conn = sqlite3.connect(db_path, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / "key.env")
+load_dotenv(PROJECT_ROOT / ".env")
 
-def init_db():
-    """Initialize databases"""
+DEFAULT_DATABASE_NAME = "AI_Finance_Advisor"
+
+_client: Optional[MongoClient] = None
+_indexes_initialized: bool = False
+
+
+def _get_mongodb_url() -> str:
+    url = os.getenv("MONGODB_URL", "").strip()
+    if not url:
+        raise RuntimeError("MONGODB_URL environment variable is not configured.")
+    return url
+
+
+def _get_database_name() -> str:
+    return os.getenv("MONGODB_DATABASE", DEFAULT_DATABASE_NAME).strip() or DEFAULT_DATABASE_NAME
+
+
+def get_client() -> MongoClient:
+    """Return the singleton MongoClient, creating it lazily if needed."""
+    global _client
+    if _client is None:
+        mongodb_url = _get_mongodb_url()
+        client_kwargs = {
+            "serverSelectionTimeoutMS": int(os.getenv("MONGODB_SERVER_TIMEOUT_MS", "10000")),
+            "connectTimeoutMS": int(os.getenv("MONGODB_CONNECT_TIMEOUT_MS", "10000")),
+            "socketTimeoutMS": int(os.getenv("MONGODB_SOCKET_TIMEOUT_MS", "20000")),
+            "maxPoolSize": int(os.getenv("MONGODB_MAX_POOL_SIZE", "50")),
+            "retryWrites": True,
+        }
+        if mongodb_url.startswith("mongodb+srv://") or "tls=true" in mongodb_url.lower():
+            client_kwargs["tlsCAFile"] = certifi.where()
+
+        _client = MongoClient(mongodb_url, **client_kwargs)
+        logger.info("MongoDB client initialized for database '%s'.", _get_database_name())
+    return _client
+
+
+def get_db() -> Database:
+    """Return the configured MongoDB database instance."""
+    client = get_client()
+    return client[_get_database_name()]
+
+
+def get_collection(name: str) -> Collection:
+    """Return a collection handle from the configured MongoDB database."""
+    return get_db()[name]
+
+
+def test_connection() -> bool:
+    """Verify MongoDB Atlas connectivity via ping without exposing credentials."""
     try:
-        # Main database for user management email,name create 
-        main_conn = sqlite3.connect("expenses.db", check_same_thread=False)
-        main_cur = main_conn.cursor()
-        
-        # Users table
-        main_cur.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id TEXT PRIMARY KEY,
-                email TEXT UNIQUE NOT NULL,
-                full_name TEXT,
-                picture TEXT,
-                hashed_password TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                last_login TIMESTAMP
-            )
-        """)
-        
-        # User sessions table
-        main_cur.execute("""
-            CREATE TABLE IF NOT EXISTS user_sessions (
-                session_id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                access_token TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                expires_at TIMESTAMP,
-                FOREIGN KEY (user_id) REFERENCES users (user_id)
-            )
-        """)
-        
-        main_conn.commit()
-        main_conn.close()
-        logger.info("Main database initialized")
-        
-        # Create data directory for user databases
-        os.makedirs("data", exist_ok=True)
-        
-    except Exception as e:
-        logger.error(f"Database initialization error: {e}")
+        client = get_client()
+        client.admin.command("ping")
+        return True
+    except Exception as exc:
+        logger.error("MongoDB connectivity check failed (%s).", exc.__class__.__name__)
+        return False
+
+
+def ensure_indexes() -> None:
+    """Create all required indexes idempotently."""
+    global _indexes_initialized
+    if _indexes_initialized:
+        return
+
+    db = get_db()
+
+    # Users
+    db["users"].create_index([("email", ASCENDING)], unique=True, name="idx_users_email_unique")
+    db["users"].create_index([("user_id", ASCENDING)], unique=True, name="idx_users_user_id_unique")
+
+    # User sessions (with TTL auto-expiration on expires_at)
+    db["user_sessions"].create_index(
+        [("session_id", ASCENDING)], unique=True, name="idx_sessions_session_id_unique"
+    )
+    db["user_sessions"].create_index([("user_id", ASCENDING)], name="idx_sessions_user_id")
+    db["user_sessions"].create_index(
+        [("expires_at", ASCENDING)], expireAfterSeconds=0, name="idx_sessions_expires_ttl"
+    )
+
+    # Expenses
+    db["expenses"].create_index(
+        [("user_id", ASCENDING), ("id", ASCENDING)], unique=True, name="idx_expenses_user_id_id_unique"
+    )
+    db["expenses"].create_index([("user_id", ASCENDING), ("date", ASCENDING)], name="idx_expenses_user_id_date")
+
+    # Budgets
+    db["budgets"].create_index(
+        [("user_id", ASCENDING), ("category", ASCENDING)], unique=True, name="idx_budgets_user_id_category_unique"
+    )
+    db["budgets"].create_index(
+        [("user_id", ASCENDING), ("id", ASCENDING)], unique=True, name="idx_budgets_user_id_id_unique"
+    )
+
+    # Savings goals
+    db["savings_goals"].create_index(
+        [("user_id", ASCENDING), ("id", ASCENDING)], unique=True, name="idx_goals_user_id_id_unique"
+    )
+
+    # Achievements
+    db["achievements"].create_index(
+        [("user_id", ASCENDING), ("badge_name", ASCENDING)],
+        unique=True,
+        name="idx_achievements_user_id_badge_unique",
+    )
+    db["achievements"].create_index(
+        [("user_id", ASCENDING), ("id", ASCENDING)], unique=True, name="idx_achievements_user_id_id_unique"
+    )
+
+    # Spending patterns
+    db["spending_patterns"].create_index(
+        [("user_id", ASCENDING), ("id", ASCENDING)], unique=True, name="idx_patterns_user_id_id_unique"
+    )
+    db["spending_patterns"].create_index(
+        [("user_id", ASCENDING), ("detected_at", ASCENDING)], name="idx_patterns_user_id_detected_at"
+    )
+
+    _indexes_initialized = True
+    logger.info("MongoDB indexes ensured on database '%s'.", db.name)
+
+
+def init_db() -> None:
+    """Initialize MongoDB connection, verify connectivity, and ensure indexes."""
+    try:
+        client = get_client()
+        client.admin.command("ping")
+        ensure_indexes()
+        logger.info("MongoDB database '%s' initialized successfully.", _get_database_name())
+    except errors.PyMongoError as exc:
+        logger.error("MongoDB initialization error (%s).", exc.__class__.__name__)
+        raise
+    except Exception as exc:
+        logger.error("Database initialization error (%s).", exc.__class__.__name__)
         raise
 
-def init_user_db(user_id: str):  ##all user creating new database
-    """Initialize database for a specific user"""
-    conn = get_db(user_id)
-    cur = conn.cursor()
-    
-    # Check if tables exist
-    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='expenses'")
-    table_exists = cur.fetchone()
-    
-    if not table_exists:
-        # Create tables if they don't exist
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS expenses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                date TEXT NOT NULL,
-                category TEXT NOT NULL,
-                amount REAL NOT NULL,
-                description TEXT,
-                is_recurring INTEGER DEFAULT 0,
-                receipt_image TEXT
-            )
-        """)
-    else:
-        # Check if columns exist and add if missing
-        cur.execute("PRAGMA table_info(expenses)")
-        columns = [col[1] for col in cur.fetchall()]
-        
-        # Add missing columns
-        if 'is_recurring' not in columns:
-            cur.execute("ALTER TABLE expenses ADD COLUMN is_recurring INTEGER DEFAULT 0")
-        if 'receipt_image' not in columns:
-            cur.execute("ALTER TABLE expenses ADD COLUMN receipt_image TEXT")
-    
-    # New tables for new features
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS budgets (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            category TEXT NOT NULL,
-            monthly_budget REAL NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS savings_goals (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            target_amount REAL NOT NULL,
-            current_amount REAL DEFAULT 0,
-            deadline DATE,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS achievements (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            badge_name TEXT NOT NULL,
-            badge_type TEXT NOT NULL,
-            earned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            progress INTEGER DEFAULT 0
-        )
-    """)
-    
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS spending_patterns (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            pattern_type TEXT NOT NULL,
-            pattern_data TEXT NOT NULL,
-            detected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    conn.commit()
-    conn.close()
-    logger.info(f"User database initialized for {user_id}")
+
+def close_db() -> None:
+    """Close the singleton MongoClient on application shutdown."""
+    global _client, _indexes_initialized
+    if _client is not None:
+        _client.close()
+        _client = None
+        _indexes_initialized = False
+        logger.info("MongoDB client closed.")
+
+
+def get_next_sequence(user_id: str, collection_name: str) -> int:
+    """Atomically generate the next per-user integer ID for API/frontend compatibility."""
+    db = get_db()
+    counter = db["counters"].find_one_and_update(
+        {"_id": f"{user_id}:{collection_name}"},
+        {"$inc": {"seq": 1}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    return int(counter["seq"])

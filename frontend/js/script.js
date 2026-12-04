@@ -1,5 +1,5 @@
 // Configuration
-const API_BASE = "http://127.0.0.1:8000";
+const API_BASE = window.APP_API_BASE || "http://127.0.0.1:8000";
 let expenses = [];
 let filteredExpenses = [];
 let categoryChart = null;
@@ -261,7 +261,18 @@ function checkAuthentication() {
 }
 
 // Logout function
-function logout() {
+async function logout() {
+    const token = localStorage.getItem('access_token');
+    if (token) {
+        try {
+            await fetch(`${API_BASE}/auth/logout`, {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+        } catch (error) {
+            console.warn('Logout endpoint warning:', error);
+        }
+    }
     localStorage.removeItem('access_token');
     localStorage.removeItem('user_id');
     localStorage.removeItem('user_email');
@@ -621,7 +632,8 @@ async function addExpense() {
         date: dateInput.value,
         category: categoryInput.value,
         amount: parseFloat(amountInput.value),
-        description: descriptionInput.value || ''
+        description: descriptionInput.value || '',
+        is_recurring: document.getElementById('isRecurring')?.checked || false
     };
 
     try {
@@ -1373,30 +1385,28 @@ function closeEditModal() {
 async function updateExpense() {
     const id = currentEditId;
     if (!id) return;
-    
+
+    const existing = expenses.find(e => e[0] === id);
     const updatedExpense = {
         date: document.getElementById('editDate').value,
         category: document.getElementById('editCategory').value,
         amount: parseFloat(document.getElementById('editAmount').value),
-        description: document.getElementById('editDescription').value
+        description: document.getElementById('editDescription').value,
+        is_recurring: existing ? Boolean(existing[5]) : false
     };
 
     try {
-        const response = await fetch(`${API_BASE}/expenses/add`, {
-            method: 'POST',
+        const response = await fetch(`${API_BASE}/expenses/update/${id}`, {
+            method: 'PUT',
             headers: getAuthHeaders(),
             body: JSON.stringify(updatedExpense)
         });
 
         if (response.ok) {
-            // Delete old expense
-            await deleteExpense(id);
-            
             showNotification('Expense updated successfully!', 'success');
             closeEditModal();
-            
-            // Refresh achievements
-            await loadAchievements();
+            await loadExpenses();
+            await initializeNewFeatures();
         } else {
             throw new Error('Failed to update expense');
         }

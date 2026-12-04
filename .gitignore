@@ -2,6 +2,7 @@
 key.env
 .env
 .env.*
+!.env.example
 
 # Python bytecode & caches
 __pycache__/
@@ -11,14 +12,17 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+.coverage
+htmlcov/
 
 # Virtual environments
 venv/
 .venv/
 env/
 
-# SQLite databases & user data
+# SQLite databases, backups & user data
 data/
+backups/
 expenses.db
 *.db
 *.sqlite

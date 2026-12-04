@@ -1,224 +1,251 @@
 # backend/api/auth.py
-from fastapi import APIRouter, HTTPException, Depends
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel
+import logging
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Optional
-from datetime import datetime, timedelta
-import sqlite3
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel
+from pymongo import errors as pymongo_errors
+
 from backend.auth import (
-    create_access_token, 
-    verify_token,
+    ACCESS_TOKEN_EXPIRE_MINUTES,
     Token,
+    create_access_token,
     get_password_hash,
-    verify_password
+    verify_password,
+    verify_token,
 )
 from backend.database import get_db
-import logging
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/auth", tags=["authentication"])
 security = HTTPBearer()
 
+
 class GoogleAuthRequest(BaseModel):
     token: str
+
 
 class SignupRequest(BaseModel):
     email: str
     password: str
     full_name: Optional[str] = None
 
+
 class LoginRequest(BaseModel):
     email: str
     password: str
 
-# Google auth endpoint removed - only email/password authentication available
+
+def _create_user_session(user_id: str, email: str) -> str:
+    """Create a JWT token and persist the session in MongoDB user_sessions."""
+    db = get_db()
+    session_id = str(uuid.uuid4())
+    now_utc = datetime.now(timezone.utc)
+    expires_delta = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    expires_at = now_utc + expires_delta
+
+    access_token = create_access_token(
+        data={"sub": user_id, "email": email, "sid": session_id},
+        expires_delta=expires_delta,
+    )
+
+    db["user_sessions"].insert_one({
+        "session_id": session_id,
+        "user_id": user_id,
+        "access_token": access_token,
+        "created_at": now_utc,
+        "expires_at": expires_at,
+    })
+
+    return access_token
+
 
 @router.post("/signup")
-async def signup(signup_request: SignupRequest):
-    """Create new user with email/password"""
+def signup(signup_request: SignupRequest):
+    """Create new user with email/password."""
     try:
+        email = signup_request.email.strip().lower()
+        if not email or "@" not in email:
+            raise HTTPException(status_code=400, detail="Valid email is required")
+
         password = signup_request.password
-        
-        # Password validation
+
         if len(password) < 8:
             raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
-        
         if len(password) > 20:
             raise HTTPException(status_code=400, detail="Password must not exceed 20 characters")
-        
-        # Check for at least one number
         if not any(char.isdigit() for char in password):
             raise HTTPException(status_code=400, detail="Password must contain at least one number")
-        
-        # Check for at least one special character
-        import re
         if not re.search(r'[!@#$%^&*()_+\-=\[\]{};\':"\\|,.<>\/?]', password):
             raise HTTPException(status_code=400, detail="Password must contain at least one special character")
-        
-        # Check for at least one uppercase letter
         if not any(char.isupper() for char in password):
             raise HTTPException(status_code=400, detail="Password must contain at least one uppercase letter")
-        
-        # Check for at least one lowercase letter
         if not any(char.islower() for char in password):
             raise HTTPException(status_code=400, detail="Password must contain at least one lowercase letter")
-        
-        # Ensure password is within bcrypt limits
-        if len(password.encode('utf-8')) > 72:
-            password = password.encode('utf-8')[:72].decode('utf-8', errors='ignore')
-        
-        conn = get_db()
-        cur = conn.cursor()
-        
-        # Check if email already exists
-        cur.execute("SELECT user_id FROM users WHERE email = ?", (signup_request.email,))
-        if cur.fetchone():
-            conn.close()
+
+        db = get_db()
+        users_col = db["users"]
+
+        if users_col.find_one({"email": email}, {"_id": 1}):
             raise HTTPException(status_code=400, detail="Email already registered")
-        
-        # Generate user ID
-        import uuid
+
         user_id = str(uuid.uuid4())
-        
-        # Hash password
         hashed_password = get_password_hash(password)
-        
-        # Create user
-        cur.execute("""
-            INSERT INTO users (user_id, email, full_name, hashed_password, created_at, last_login)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            user_id,
-            signup_request.email,
-            signup_request.full_name,
-            hashed_password,
-            datetime.now(),
-            datetime.now()
-        ))
-        
-        conn.commit()
-        conn.close()
-        
-        # Create JWT token
-        access_token_expires = timedelta(minutes=30)
-        access_token = create_access_token(
-            data={"sub": user_id, "email": signup_request.email},
-            expires_delta=access_token_expires
-        )
-        
+        now_utc = datetime.now(timezone.utc)
+
+        users_col.insert_one({
+            "user_id": user_id,
+            "email": email,
+            "full_name": signup_request.full_name,
+            "picture": None,
+            "hashed_password": hashed_password,
+            "created_at": now_utc,
+            "last_login": now_utc,
+        })
+
+        access_token = _create_user_session(user_id, email)
+
         return Token(
             access_token=access_token,
             token_type="bearer",
             user_id=user_id,
-            email=signup_request.email
+            email=email,
         )
-        
+
     except HTTPException:
         raise
+    except pymongo_errors.DuplicateKeyError:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    except pymongo_errors.PyMongoError as e:
+        logger.error("Database error in signup (%s)", e.__class__.__name__)
+        raise HTTPException(status_code=500, detail="Database error")
     except Exception as e:
-        logger.error(f"Signup error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Signup error (%s)", e.__class__.__name__)
+        raise HTTPException(status_code=500, detail="Internal server error")
+
 
 @router.post("/login")
-async def login(login_request: LoginRequest):
-    """Login with email/password"""
+def login(login_request: LoginRequest):
+    """Login with email/password."""
     try:
-        conn = get_db()
-        cur = conn.cursor()
-        
-        # Get user
-        cur.execute("""
-            SELECT user_id, email, full_name, hashed_password 
-            FROM users 
-            WHERE email = ?
-        """, (login_request.email,))
-        
-        user = cur.fetchone()
-        
-        if not user:
-            conn.close()
-            raise HTTPException(status_code=401, detail="Invalid credentials")
-        
-        # Verify password
-        if not verify_password(login_request.password, user["hashed_password"]):
-            conn.close()
-            raise HTTPException(status_code=401, detail="Invalid credentials")
-        
-        # Update last login
-        cur.execute("""
-            UPDATE users SET last_login = ? WHERE user_id = ?
-        """, (datetime.now(), user["user_id"]))
-        
-        conn.commit()
-        conn.close()
-        
-        # Create JWT token
-        access_token_expires = timedelta(minutes=30)
-        access_token = create_access_token(
-            data={"sub": user["user_id"], "email": user["email"]},
-            expires_delta=access_token_expires
+        email = login_request.email.strip().lower()
+        db = get_db()
+        users_col = db["users"]
+
+        user = users_col.find_one(
+            {"email": email},
+            {"user_id": 1, "email": 1, "full_name": 1, "hashed_password": 1},
         )
-        
+
+        if not user:
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+
+        if not verify_password(login_request.password, user["hashed_password"]):
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+
+        now_utc = datetime.now(timezone.utc)
+        users_col.update_one(
+            {"user_id": user["user_id"]},
+            {"$set": {"last_login": now_utc}},
+        )
+
+        access_token = _create_user_session(user["user_id"], user["email"])
+
         return Token(
             access_token=access_token,
             token_type="bearer",
             user_id=user["user_id"],
-            email=user["email"]
+            email=user["email"],
         )
-        
+
     except HTTPException:
         raise
-    except sqlite3.Error as e:
-        logger.error(f"Database error in login: {e}")
+    except pymongo_errors.PyMongoError as e:
+        logger.error("Database error in login (%s)", e.__class__.__name__)
         raise HTTPException(status_code=500, detail="Database error")
     except Exception as e:
-        logger.error(f"Login error: {e}")
+        logger.error("Login error (%s)", e.__class__.__name__)
         raise HTTPException(status_code=500, detail="Internal server error")
 
-@router.get("/me")
-async def get_current_user(token: str = Depends(security)):
-    """Get current user info"""
+
+def get_current_user_dependency(token: HTTPAuthorizationCredentials = Depends(security)):
+    """Verify JWT token and active user session."""
+    token_data = verify_token(token.credentials)
+    if not token_data:
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    if token_data.session_id:
+        try:
+            db = get_db()
+            session = db["user_sessions"].find_one(
+                {"session_id": token_data.session_id, "user_id": token_data.user_id},
+                {"expires_at": 1},
+            )
+            if not session:
+                raise HTTPException(status_code=401, detail="Session expired or logged out")
+
+            expires_at = session.get("expires_at")
+            if expires_at:
+                if expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+                if expires_at <= datetime.now(timezone.utc):
+                    db["user_sessions"].delete_one({"session_id": token_data.session_id})
+                    raise HTTPException(status_code=401, detail="Session expired")
+        except HTTPException:
+            raise
+        except pymongo_errors.PyMongoError as e:
+            logger.error("Database error verifying session (%s)", e.__class__.__name__)
+            raise HTTPException(status_code=500, detail="Database error")
+
+    return token_data
+
+
+@router.post("/logout")
+def logout(current_user=Depends(get_current_user_dependency)):
+    """Revoke current user session in MongoDB."""
     try:
-        credentials: HTTPAuthorizationCredentials = token
-        token_data = verify_token(credentials.credentials)
-        
-        if not token_data:
-            raise HTTPException(status_code=401, detail="Invalid token")
-        
-        conn = get_db()
-        cur = conn.cursor()
-        
-        cur.execute("""
-            SELECT user_id, email, full_name, picture, created_at, last_login
-            FROM users 
-            WHERE user_id = ?
-        """, (token_data.user_id,))
-        
-        user = cur.fetchone()
-        conn.close()
-        
+        db = get_db()
+        if current_user.session_id:
+            db["user_sessions"].delete_one(
+                {"session_id": current_user.session_id, "user_id": current_user.user_id}
+            )
+        return {"status": "success", "message": "Logged out successfully"}
+    except pymongo_errors.PyMongoError as e:
+        logger.error("Database error in logout (%s)", e.__class__.__name__)
+        raise HTTPException(status_code=500, detail="Database error")
+
+
+@router.get("/me")
+def get_current_user(current_user=Depends(get_current_user_dependency)):
+    """Get current user info."""
+    try:
+        db = get_db()
+        user = db["users"].find_one(
+            {"user_id": current_user.user_id},
+            {"_id": 0, "hashed_password": 0},
+        )
+
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
-        
+
         return {
             "user_id": user["user_id"],
             "email": user["email"],
-            "full_name": user["full_name"],
-            "picture": user["picture"],
-            "created_at": user["created_at"],
-            "last_login": user["last_login"]
+            "full_name": user.get("full_name"),
+            "picture": user.get("picture"),
+            "created_at": user.get("created_at"),
+            "last_login": user.get("last_login"),
         }
-        
-    except Exception as e:
-        logger.error(f"Get user error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
 
-# Dependency to get current user
-def get_current_user_dependency(token: str = Depends(security)):
-    credentials: HTTPAuthorizationCredentials = token
-    token_data = verify_token(credentials.credentials)
-    
-    if not token_data:
-        raise HTTPException(status_code=401, detail="Invalid token")
-    
-    return token_data
+    except HTTPException:
+        raise
+    except pymongo_errors.PyMongoError as e:
+        logger.error("Database error in get_current_user (%s)", e.__class__.__name__)
+        raise HTTPException(status_code=500, detail="Database error")
+    except Exception as e:
+        logger.error("Get user error (%s)", e.__class__.__name__)
+        raise HTTPException(status_code=500, detail="Internal server error")

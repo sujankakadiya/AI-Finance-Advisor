@@ -1,79 +1,107 @@
-from fastapi import APIRouter, Depends
-from backend.database import get_db, init_user_db
-from backend.api.auth import get_current_user_dependency
+# backend/api/achievements.py
 import logging
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends
+
+from backend.api.auth import get_current_user_dependency
+from backend.database import get_db, get_next_sequence
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/achievements", tags=["achievements"])
 
+BADGE_TITLES = {
+    "tracking_streak_7": {
+        "title": "7-Day Tracking Streak",
+        "icon": "🔥",
+        "desc": "Tracked expenses for 7 days",
+    },
+    "first_expense": {
+        "title": "Getting Started",
+        "icon": "🎯",
+        "desc": "Added your first expense",
+    },
+    "big_spender": {
+        "title": "Active Tracker",
+        "icon": "📊",
+        "desc": "Tracked 10+ expenses",
+    },
+    "category_explorer": {
+        "title": "Category Explorer",
+        "icon": "🗂️",
+        "desc": "Used 5+ different categories",
+    },
+    "high_value": {
+        "title": "Big Purchase",
+        "icon": "💎",
+        "desc": "Tracked expense over ₹5,000",
+    },
+    "budget_master": {
+        "title": "Budget Master",
+        "icon": "💰",
+        "desc": "Stayed under all budgets",
+    },
+    "super_saver": {
+        "title": "Super Saver",
+        "icon": "🏆",
+        "desc": "Saved 20%+ of income",
+    },
+}
+
+
 @router.get("/all")
-def get_achievements(current_user = Depends(get_current_user_dependency)):
-    """Get user achievements"""
+def get_achievements(current_user=Depends(get_current_user_dependency)):
+    """Get user achievements."""
     try:
-        init_user_db(current_user.user_id)
-        conn = get_db(current_user.user_id)
-        cur = conn.cursor()
-        cur.execute("SELECT badge_name, badge_type, earned_at FROM achievements ORDER BY earned_at DESC")
-        rows = cur.fetchall()
-        conn.close()
-        
-        # Map badge names to titles
-        badge_titles = {
-            "tracking_streak_7": {"title": "7-Day Tracking Streak", "icon": "🔥", "desc": "Tracked expenses for 7 days"},
-            "first_expense": {"title": "Getting Started", "icon": "🎯", "desc": "Added your first expense"},
-            "big_spender": {"title": "Active Tracker", "icon": "📊", "desc": "Tracked 10+ expenses"},
-            "category_explorer": {"title": "Category Explorer", "icon": "🗂️", "desc": "Used 5+ different categories"},
-            "high_value": {"title": "Big Purchase", "icon": "💎", "desc": "Tracked expense over ₹5,000"},
-            "budget_master": {"title": "Budget Master", "icon": "💰", "desc": "Stayed under all budgets"},
-            "super_saver": {"title": "Super Saver", "icon": "🏆", "desc": "Saved 20%+ of income"},
-            "receipt_pro": {"title": "Receipt Pro", "icon": "📸", "desc": "Scanned 5+ receipts"}
-        }
-        
+        db = get_db()
+        rows = db["achievements"].find({"user_id": current_user.user_id}).sort("earned_at", -1)
+
         result = []
         for row in rows:
-            badge_name = row[0]
-            info = badge_titles.get(badge_name, {"title": badge_name, "icon": "🏅", "desc": "Achievement earned"})
-            
+            badge_name = row["badge_name"]
+            info = BADGE_TITLES.get(
+                badge_name,
+                {"title": badge_name, "icon": "🏅", "desc": "Achievement earned"},
+            )
+            earned_at = row.get("earned_at")
+            if isinstance(earned_at, datetime):
+                earned_at = earned_at.isoformat()
+
             result.append({
                 "badge_name": badge_name,
-                "badge_type": row[1],
+                "badge_type": row["badge_type"],
                 "title": info["title"],
                 "icon": info["icon"],
                 "description": info["desc"],
-                "earned_at": row[2]
+                "earned_at": earned_at,
             })
-        
-        return {
-            "earned": result,
-            "new": []
-        }
+
+        return {"earned": result, "new": []}
     except Exception as e:
-        logger.error(f"Error getting achievements: {e}")
+        logger.error("Error getting achievements: %s", e)
         return {"earned": [], "new": []}
 
+
 @router.post("/test-award")
-def test_award_achievement(current_user = Depends(get_current_user_dependency)):
-    """Test endpoint to award a sample achievement"""
+def test_award_achievement(current_user=Depends(get_current_user_dependency)):
+    """Test endpoint to award a sample achievement."""
     try:
-        init_user_db(current_user.user_id)
-        conn = get_db(current_user.user_id)
-        cur = conn.cursor()
-        
-        # Check if test achievement already exists
-        cur.execute("SELECT badge_name FROM achievements WHERE badge_name = 'first_expense'")
-        if cur.fetchone():
-            conn.close()
+        db = get_db()
+        user_id = current_user.user_id
+
+        if db["achievements"].find_one({"user_id": user_id, "badge_name": "first_expense"}, {"_id": 1}):
             return {"message": "Test achievement already awarded"}
-        
-        # Award test achievement
-        cur.execute("""
-            INSERT INTO achievements (badge_name, badge_type, earned_at)
-            VALUES ('first_expense', 'milestone', CURRENT_TIMESTAMP)
-        """)
-        conn.commit()
-        conn.close()
-        
+
+        db["achievements"].insert_one({
+            "id": get_next_sequence(user_id, "achievements"),
+            "user_id": user_id,
+            "badge_name": "first_expense",
+            "badge_type": "milestone",
+            "earned_at": datetime.now(timezone.utc),
+            "progress": 0,
+        })
+
         return {"message": "Test achievement awarded successfully"}
     except Exception as e:
-        logger.error(f"Error awarding test achievement: {e}")
+        logger.error("Error awarding test achievement: %s", e)
         return {"error": str(e)}

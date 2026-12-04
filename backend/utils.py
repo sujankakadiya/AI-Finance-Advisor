@@ -271,24 +271,26 @@ def predict_future_expenses(expenses, months=3):
 def check_and_award_achievements(expenses, user_id):
     """Check and award achievements based on spending patterns"""
     try:
-        from backend.database import get_db, init_user_db
-        
-        # Initialize user database
-        init_user_db(user_id)
-        conn = get_db(user_id)
-        cur = conn.cursor()
-        
+        from datetime import timezone
+        from pymongo import errors as pymongo_errors
+        from backend.database import get_db, get_next_sequence
+
+        db = get_db()
+        achievements_col = db["achievements"]
+
         achievements = []
-        
-        # Check existing achievements
-        cur.execute("SELECT badge_name FROM achievements")
-        existing = [row[0] for row in cur.fetchall()]
-        
+
+        # Check existing achievements for this user
+        existing = {
+            doc["badge_name"]
+            for doc in achievements_col.find({"user_id": user_id}, {"badge_name": 1})
+        }
+
         # 1. Consistency Badge (7 days of tracking)
         recent_dates = set()
         for e in expenses[-30:]:  # Check last 30 expenses
             recent_dates.add(e[1])
-        
+
         if len(recent_dates) >= 7 and "tracking_streak_7" not in existing:
             achievements.append({
                 "badge_name": "tracking_streak_7",
@@ -297,7 +299,7 @@ def check_and_award_achievements(expenses, user_id):
                 "description": "Tracked expenses for 7 consecutive days",
                 "icon": "🔥"
             })
-        
+
         # 2. First Expense Badge
         if len(expenses) >= 1 and "first_expense" not in existing:
             achievements.append({
@@ -307,7 +309,7 @@ def check_and_award_achievements(expenses, user_id):
                 "description": "Added your first expense",
                 "icon": "🎯"
             })
-        
+
         # 3. Big Spender Badge (10+ expenses)
         if len(expenses) >= 10 and "big_spender" not in existing:
             achievements.append({
@@ -317,7 +319,7 @@ def check_and_award_achievements(expenses, user_id):
                 "description": "Tracked 10+ expenses",
                 "icon": "📊"
             })
-        
+
         # 4. Category Explorer (5+ different categories)
         categories = set(e[2] for e in expenses)
         if len(categories) >= 5 and "category_explorer" not in existing:
@@ -328,7 +330,7 @@ def check_and_award_achievements(expenses, user_id):
                 "description": "Used 5+ different expense categories",
                 "icon": "🗂️"
             })
-        
+
         # 5. High Value Tracker (expense over ₹5000)
         high_value_expenses = [e for e in expenses if e[3] >= 5000]
         if len(high_value_expenses) >= 1 and "high_value" not in existing:
@@ -339,19 +341,26 @@ def check_and_award_achievements(expenses, user_id):
                 "description": "Tracked an expense over ₹5,000",
                 "icon": "💎"
             })
-        
-        # Save new achievements
+
+        # Save new achievements to MongoDB
+        now_utc = datetime.now(timezone.utc)
+        saved_achievements = []
         for achievement in achievements:
-            cur.execute("""
-                INSERT INTO achievements (badge_name, badge_type, earned_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-            """, (achievement["badge_name"], achievement["badge_type"]))
-        
-        conn.commit()
-        conn.close()
-        
-        logger.info(f"Awarded {len(achievements)} new achievements to user {user_id}")
-        return achievements
+            try:
+                achievements_col.insert_one({
+                    "id": get_next_sequence(user_id, "achievements"),
+                    "user_id": user_id,
+                    "badge_name": achievement["badge_name"],
+                    "badge_type": achievement["badge_type"],
+                    "earned_at": now_utc,
+                    "progress": 0,
+                })
+                saved_achievements.append(achievement)
+            except pymongo_errors.DuplicateKeyError:
+                continue
+
+        logger.info(f"Awarded {len(saved_achievements)} new achievements to user {user_id}")
+        return saved_achievements
     except Exception as e:
         logger.error(f"Error checking achievements: {e}")
         return []

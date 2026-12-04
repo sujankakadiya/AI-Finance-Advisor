@@ -1,63 +1,67 @@
-from fastapi import APIRouter, Depends
-from backend.database import get_db, init_user_db
-from backend.api.auth import get_current_user_dependency
+# backend/api/dashboard.py
 import logging
 from datetime import datetime, timedelta
+
+from fastapi import APIRouter, Depends
+
+from backend.api.auth import get_current_user_dependency
+from backend.database import get_db
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 
+
 @router.get("/stats")
-def get_dashboard_stats(current_user = Depends(get_current_user_dependency)):
-    """Get comprehensive dashboard statistics"""
+def get_dashboard_stats(current_user=Depends(get_current_user_dependency)):
+    """Get comprehensive dashboard statistics for the authenticated user."""
     try:
-        init_user_db(current_user.user_id)
-        conn = get_db(current_user.user_id)
-        cur = conn.cursor()
-        
+        db = get_db()
+        user_id = current_user.user_id
+
         # Total expenses
-        cur.execute("SELECT IFNULL(SUM(amount), 0) FROM expenses")  # cspell:disable-line
-        total_expenses = cur.fetchone()[0]
-        
+        total_agg = list(
+            db["expenses"].aggregate([
+                {"$match": {"user_id": user_id}},
+                {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
+            ])
+        )
+        total_expenses = float(total_agg[0]["total"]) if total_agg else 0.0
+
         # This month
-        current_month = datetime.now().strftime('%Y-%m')
-        cur.execute("SELECT IFNULL(SUM(amount), 0) FROM expenses WHERE date LIKE ?", (f"{current_month}%",))  # cspell:disable-line
-        month_expenses = cur.fetchone()[0]
-        
+        current_month = datetime.now().strftime("%Y-%m")
+        month_agg = list(
+            db["expenses"].aggregate([
+                {"$match": {"user_id": user_id, "date": {"$regex": f"^{current_month}"}}},
+                {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
+            ])
+        )
+        month_expenses = float(month_agg[0]["total"]) if month_agg else 0.0
+
         # Categories count
-        cur.execute("SELECT COUNT(DISTINCT category) FROM expenses")
-        category_count = cur.fetchone()[0]
-        
+        category_count = len(db["expenses"].distinct("category", {"user_id": user_id}))
+
         # Recent transactions (last 7 days)
-        week_ago = (datetime.now() - timedelta(days=7)).strftime('%Y-%m-%d')
-        cur.execute("SELECT COUNT(*) FROM expenses WHERE date >= ?", (week_ago,))
-        recent_count = cur.fetchone()[0]
-        
-        # Budget status
-        cur.execute("SELECT COUNT(*) FROM budgets")
-        budget_count = cur.fetchone()[0]
-        
-        # Savings goals
-        cur.execute("SELECT COUNT(*) FROM savings_goals")
-        goals_count = cur.fetchone()[0]
-        
-        # Achievements
-        cur.execute("SELECT COUNT(*) FROM achievements")
-        achievements_count = cur.fetchone()[0]
-        
-        conn.close()
-        
+        week_ago = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+        recent_count = db["expenses"].count_documents(
+            {"user_id": user_id, "date": {"$gte": week_ago}}
+        )
+
+        # Counts for budgets, goals, and achievements
+        budget_count = db["budgets"].count_documents({"user_id": user_id})
+        goals_count = db["savings_goals"].count_documents({"user_id": user_id})
+        achievements_count = db["achievements"].count_documents({"user_id": user_id})
+
         return {
-            "total_expenses": float(total_expenses) if total_expenses else 0.0,
-            "month_expenses": float(month_expenses) if month_expenses else 0.0,
+            "total_expenses": total_expenses,
+            "month_expenses": month_expenses,
             "category_count": category_count,
             "recent_count": recent_count,
             "budget_count": budget_count,
             "goals_count": goals_count,
-            "achievements_count": achievements_count
+            "achievements_count": achievements_count,
         }
     except Exception as e:
-        logger.error(f"Error getting dashboard stats: {e}")
+        logger.error("Error getting dashboard stats: %s", e)
         return {
             "total_expenses": 0.0,
             "month_expenses": 0.0,
@@ -65,5 +69,5 @@ def get_dashboard_stats(current_user = Depends(get_current_user_dependency)):
             "recent_count": 0,
             "budget_count": 0,
             "goals_count": 0,
-            "achievements_count": 0
+            "achievements_count": 0,
         }
